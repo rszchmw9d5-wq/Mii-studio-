@@ -2,7 +2,7 @@ import * as THREE from "three";
 // make sure types work with the patched GLTF loader
 import {
   GLTFLoader as TrueGLTFLoader,
-  type GLTF,
+  type GLTF
 } from "three/addons/loaders/GLTFLoader.js";
 // very hacky but it works to fix the shader bug...
 import { GLTFLoader } from "./3d/Custom_GLTFLoader";
@@ -14,7 +14,7 @@ import {
   MiiSwitchSkinColorSRGB,
   MiiSwitchSkinColorLinear,
   SwitchMiiColorTableLinear,
-  SwitchMiiColorTableSRGB,
+  SwitchMiiColorTableSRGB
 } from "../constants/ColorTables";
 import {
   cMaterialName,
@@ -24,9 +24,9 @@ import {
   cPantsColorGrayLinear,
   cPantsColorRed,
   cPantsColorRedLinear,
-  MiiFavoriteFFLColorLookupTable,
+  MiiFavoriteFFLColorLookupTable
 } from "./3d/shader/fflShaderConst";
-import { RenderPart } from "./MiiEditor";
+import { MiiEditor, RenderPart } from "./MiiEditor";
 import { Config } from "../config";
 import { getSoundManager } from "./audio/SoundManager";
 import { SparkleParticle } from "./3d/effect/SparkleParticle";
@@ -36,15 +36,19 @@ import localforage from "localforage";
 import { traverseAddShader, traverseMesh } from "./3d/shader/ShaderUtils";
 import { getSetting } from "../util/SettingsHelper";
 import { ShaderType } from "../constants/BodyShaderTypes";
-import { getHeadModel } from "../util/MiiRendering";
+import { getHeadModel, getMaskTex, type ModelFlag } from "../util/MiiRendering";
+import type { CharModel } from "../external/ffl.js/ffl";
+import { LUTShaderMaterial } from "../external/ffl.js/LUTShaderMaterial";
+import { FFLShaderMaterial } from "../external/ffl.js/FFLShaderMaterial";
+import JSZip from "jszip";
 
 export enum CameraPosition {
   MiiHead,
-  MiiFullBody,
+  MiiFullBody
 }
 export enum SetupType {
   Normal,
-  Screenshot,
+  Screenshot
 }
 
 export class Mii3DScene {
@@ -55,6 +59,8 @@ export class Mii3DScene {
   #scene: THREE.Scene;
   #renderer: THREE.WebGLRenderer;
   #parent: HTMLElement;
+  #pastCharModel!: CharModel;
+  #pastCharMask!: CharModel;
   mii: Mii;
   ready: boolean;
   headReady: boolean;
@@ -70,6 +76,8 @@ export class Mii3DScene {
   handColor!: [number, number, number];
   shaderType!: ShaderType;
   simpleShaderLegacyColors!: boolean;
+  hatModels!: GLTF[];
+  editor?: MiiEditor;
 
   constructor(
     mii: Mii,
@@ -77,7 +85,8 @@ export class Mii3DScene {
     setupType: SetupType = SetupType.Normal,
     initCallback?: (renderer: THREE.WebGLRenderer) => any,
     // shaderOverride uses MeshStandardMaterial
-    shaderOverride: boolean = false
+    shaderOverride: boolean = false,
+    editor?: MiiEditor
   ) {
     this.animations = new Map();
     this.animators = new Map();
@@ -94,11 +103,12 @@ export class Mii3DScene {
     this.headReady = false;
     if (initCallback) this.#initCallback = initCallback;
     this.shaderOverride = shaderOverride;
+    this.editor = editor;
 
     if (setupType === SetupType.Screenshot) {
       this.#renderer = new THREE.WebGLRenderer({
         antialias: true,
-        preserveDrawingBuffer: true,
+        preserveDrawingBuffer: true
       });
     } else {
       this.#renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -134,7 +144,7 @@ export class Mii3DScene {
           "./cube_map.png", // py.png
           "./cube_map.png", // ny.png
           "./cube_map.png", // pz.png
-          "./cube_map.png", // nz.png
+          "./cube_map.png" // nz.png
         ]);
         this.#scene.environment = environmentMap;
         this.#scene.environmentIntensity = 1.25;
@@ -156,7 +166,7 @@ export class Mii3DScene {
     });
 
     this.#renderer.setSize(512, 512);
-    // this.#renderer.setPixelRatio(window.devicePixelRatio * 0.1);
+    this.#renderer.setPixelRatio(window.devicePixelRatio);
 
     CameraControls.install({ THREE });
 
@@ -196,7 +206,7 @@ export class Mii3DScene {
           this.#controls.maxDistance = 140;
           this.#controls.minAzimuthAngle = -Math.PI;
           this.#controls.maxAzimuthAngle = Math.PI;
-          this.#controls.dollyTo(100);
+          this.#controls.dollyTo(380 / 10);
           this.cameraPan = false;
         }
       };
@@ -241,7 +251,30 @@ export class Mii3DScene {
 
     this.#camera.aspect = this.#parent.offsetWidth / this.#parent.offsetHeight;
     this.#camera.updateProjectionMatrix();
-    this.#renderer.setSize(this.#parent.offsetWidth, this.#parent.offsetHeight);
+    setTimeout(() => {
+      this.resizeRendererToDisplaySize();
+    }, 500);
+  }
+  async #loadHatModels(path: string = "./assets/models/hat_models_bundle.zip") {
+    this.hatModels = [];
+
+    // Load hat models bundle
+    const data = await fetch(path).then((j) => j.blob());
+    const zip = await JSZip.loadAsync(data);
+    let promises = [];
+    const fileList = Object.keys(zip.files);
+    for (const file of fileList) {
+      promises.push(zip.files[file].async("blob"));
+    }
+    const resolves = await Promise.all(promises);
+    for (let i = 0; i < fileList.length; i++) {
+      console.log("File:", fileList[i]);
+      const url = URL.createObjectURL(resolves[i]);
+      const gltf = await this.#gltfLoader.loadAsync(url);
+      // i + 1 since hat type starts from index 1.
+      this.hatModels[i + 1] = gltf;
+      URL.revokeObjectURL(url);
+    }
   }
   currentPosition!: CameraPosition;
   focusCamera(
@@ -289,7 +322,7 @@ export class Mii3DScene {
         this.#controls.rotateTo(0, Math.PI / 2, transition);
         this.#controls.dollyTo(25, transition);
         if (this.cameraPan === false) {
-          this.#controls.dollyTo(100, transition);
+          this.#controls.dollyTo(65, transition);
         }
       }
       return pos;
@@ -317,7 +350,19 @@ export class Mii3DScene {
   ) {
     this.#camera.aspect = width / height;
     this.#camera.updateProjectionMatrix();
-    this.#renderer.setSize(width, height);
+    this.resizeRendererToDisplaySize();
+  }
+  // copied from three.js manual code lol
+  resizeRendererToDisplaySize() {
+    const canvas = this.#renderer.domElement;
+    const pixelRatio = window.devicePixelRatio;
+    const width = Math.floor(canvas.clientWidth * pixelRatio);
+    const height = Math.floor(canvas.clientHeight * pixelRatio);
+    const needResize = canvas.width !== width || canvas.height !== height;
+    if (needResize) {
+      this.#renderer.setSize(width, height, false);
+    }
+    return needResize;
   }
   async init() {
     if (this.ready) return;
@@ -325,6 +370,7 @@ export class Mii3DScene {
     this.getRendererElement().style.opacity = "0";
     await this.#addBody();
     this.swapAnimation("Wait", true);
+    await this.#loadHatModels();
     //await this.updateMiiHead();
     // ^^ will happen on first render()
     this.ready = true;
@@ -434,14 +480,14 @@ export class Mii3DScene {
         cullMode: 1,
         modulateColor: MiiFavoriteFFLColorLookupTable[this.mii.favoriteColor],
         modulateMode: 0,
-        modulateType: cMaterialName.FFL_MODULATE_TYPE_SHAPE_BODY,
+        modulateType: 9
       };
       if (this.shaderOverride)
         // Override material with a MeshStandardMaterial
         gBodyMesh.material = new THREE.MeshStandardMaterial({
           roughness: 1,
           metalness: 1,
-          color: MiiFavoriteColorLookupTable[this.mii.favoriteColor],
+          color: MiiFavoriteColorLookupTable[this.mii.favoriteColor]
         });
       // adds shader material
       else traverseMesh(gBodyMesh, this.mii);
@@ -453,16 +499,19 @@ export class Mii3DScene {
         cullMode: 1,
         modulateColor: MiiFavoriteFFLColorLookupTable[this.mii.favoriteColor],
         modulateMode: 0,
-        modulateType: cMaterialName.FFL_MODULATE_TYPE_SHAPE_BODY,
+        modulateType: 9
       };
       if (this.shaderOverride)
         gHandsMesh.material = new THREE.MeshStandardMaterial({
           roughness: 1,
           metalness: 1,
-          color: MiiFavoriteColorLookupTable[this.mii.favoriteColor],
+          color: MiiFavoriteColorLookupTable[this.mii.favoriteColor]
         });
       // adds shader material
-      else traverseMesh(gHandsMesh, this.mii);
+      else {
+        if (Config.renderer.useRendererServer)
+          traverseMesh(gHandsMesh, this.mii);
+      }
 
       const gLegsMesh = glb.scene.getObjectByName(
         `legs_${type}`
@@ -471,7 +520,7 @@ export class Mii3DScene {
         cullMode: 1,
         modulateColor: cPantsColorGray,
         modulateMode: 0,
-        modulateType: cMaterialName.FFL_MODULATE_TYPE_SHAPE_PANTS,
+        modulateType: 10
       };
       if (this.shaderOverride)
         gLegsMesh.material = new THREE.MeshStandardMaterial({
@@ -481,7 +530,7 @@ export class Mii3DScene {
             this.getPantsColor()[0],
             this.getPantsColor()[1],
             this.getPantsColor()[2]
-          ),
+          )
         });
       // adds shader material
       else traverseMesh(gLegsMesh, this.mii);
@@ -499,7 +548,7 @@ export class Mii3DScene {
 
     const loaders = [
       setupMiiBody(`./assets/models/miiBodyM_${bodyModel}.glb`, "m"),
-      setupMiiBody(`./assets/models/miiBodyF_${bodyModel}.glb`, "f"),
+      setupMiiBody(`./assets/models/miiBodyF_${bodyModel}.glb`, "f")
     ];
 
     await Promise.all(loaders);
@@ -521,7 +570,7 @@ export class Mii3DScene {
     }
     return useLinearColors ? cPantsColorGrayLinear : cPantsColorGray;
   }
-  async updateBody() {
+  async updateBody(force?: boolean) {
     if (!this.ready) return;
 
     this.type = this.mii.gender === 0 ? "m" : "f";
@@ -706,8 +755,8 @@ export class Mii3DScene {
       type: string
     ) => {
       const isWiiUShader =
-        (shaderSetting.startsWith("wiiu") ||
-          shaderSetting === "lightDisabled") &&
+        // (shaderSetting.startsWith("wiiu") ||
+        //   shaderSetting === "lightDisabled") &&
         this.shaderOverride === false;
       const colorHands = await getSetting("bodyModelHands");
 
@@ -845,6 +894,12 @@ export class Mii3DScene {
         assignMaterial(bodyF, "f");
         break;
     }
+
+    // Update camera smoothly when body scaling is changed in the editor
+    if (force)
+      requestAnimationFrame(() => {
+        this.focusCamera(this.currentPosition, true, true, false);
+      });
   }
   debugGetScene() {
     return this.#scene;
@@ -882,6 +937,7 @@ export class Mii3DScene {
             });
           });
         }
+
         try {
           // CUSTOM APP-SPECIFIC DATA
           let favoriteColor: number = this.mii.favoriteColor;
@@ -917,11 +973,27 @@ export class Mii3DScene {
                 miiName: this.mii.miiName,
                 creatorName: this.mii.creatorName,
                 miic: encodeURIComponent(this.mii.encode().toString("base64")),
-                ...params,
+                ...params
               } as unknown as any)
             );
           } else {
-            GLB = await getHeadModel(tmpMii);
+            if (this.#pastCharModel) {
+              // console.log("Past Char Model:", this.#pastCharModel);
+              if (this.#pastCharModel.dispose) this.#pastCharModel.dispose();
+            }
+
+            let modelType: ModelFlag = "NORMAL";
+
+            switch (params.modelType) {
+              case "hat":
+                modelType = "HAT";
+                break;
+              case "face_only":
+                modelType = "FACE_ONLY";
+                break;
+            }
+
+            GLB = await getHeadModel(tmpMii, this, modelType);
           }
           //@ts-expect-error
           window.GLB = GLB;
@@ -932,93 +1004,19 @@ export class Mii3DScene {
           // GLB.scene.rotation.set(-Math.PI / 2, 0, 0);
           GLB.scene.scale.set(0.12, 0.12, 0.12);
 
-          try {
-            if (this.mii.extHatType !== 0) {
-              let hatModel = await this.#gltfLoader.loadAsync(
-                `./assets/models/hat_${this.mii.extHatType}.glb`
-              );
-
-              hatModel.scene.name = "HatScene";
-              hatModel.scene.renderOrder = -1;
-              let i = 0;
-              if (GLB.asset.extras.partsTransform.hatTranslate) {
-                const [x, y, z] = GLB.asset.extras.partsTransform.hatTranslate;
-                console.log(GLB.asset.extras.partsTransform.hatTranslate);
-                const vec = new THREE.Vector3(x, y, z);
-                hatModel.scene.position.add(vec);
-                //@ts-expect-error
-                window.hatModel = hatModel;
-              }
-              let shaderSetting = await getSetting("shaderType");
-              hatModel.scene.traverse((o: any) => {
-                // "HatRoot" would be the name of the parent object to the hat if it is an armature
-                if (o.name === "HatScene" || o.name === "HatRoot") return;
-
-                if ((o as THREE.Mesh).isMesh) {
-                  let m = o as THREE.Mesh;
-                  const mat = m.material as THREE.MeshStandardMaterial;
-
-                  let tableToPullFrom = MiiFavoriteColorVec3Table;
-                  if (shaderSetting === "none") {
-                    // bug: inaccurate colors
-                    tableToPullFrom = MiiFavoriteColorVec3Table;
-
-                    if (this.simpleShaderLegacyColors === true) {
-                      tableToPullFrom = MiiFavoriteColorVec3Table;
-                    }
-                  }
-                  const tex = multiplyTexture(
-                    mat.map!,
-                    tableToPullFrom[
-                      this.mii.extHatColor !== 0
-                        ? this.mii.extHatColor - 1
-                        : this.mii.favoriteColor
-                    ]
-                  );
-                  // VERY HACKY SET HAT TEXTURE
-                  // setTimeout(() => {
-                  // (
-                  //   m.material as THREE.ShaderMaterial
-                  // ).uniforms.s_texture.value = tex;
-                  // }, 16.66);
-                  m.material = new THREE.MeshBasicMaterial({
-                    color: 0xffffff,
-                    map: tex,
-                  });
-                  m.material.needsUpdate = true;
-                  m.geometry.userData = {
-                    // ignore: 1,
-                    cullMode: 0,
-                    modulateColor:
-                      MiiFavoriteColorVec3Table[
-                        this.mii.extHatColor !== 0
-                          ? this.mii.extHatColor - 1
-                          : this.mii.favoriteColor
-                      ],
-                    modulateMode: 5, //5,
-                    modulateType: 5, //5,
-                  };
-
-                  i++;
-                }
-              });
-
-              GLB.scene.add(hatModel.scene);
-            }
-          } catch (e) {
-            console.error(
-              "Hat type resulted in an error, but we're not going to let that stop the head from rendering!",
-              e
-            );
-          }
-
           // enable shader on head
           this.#scene.remove(...head);
           // hack to force remove head anyways
           this.#scene.getObjectsByProperty("name", "MiiHead").forEach((obj) => {
             obj.parent!.remove(obj);
           });
-          traverseAddShader(GLB.scene, this.mii);
+
+          if (Config.renderer.useRendererServer)
+            traverseAddShader(GLB.scene, this.mii);
+          else {
+            this.#pastCharModel = (GLB as any).CharModel;
+          }
+
           console.debug("Traversing shader now");
 
           const body = this.#scene.getObjectByName(this.type)!;
@@ -1053,9 +1051,96 @@ export class Mii3DScene {
             GLB.scene.rotation.z -= Math.PI / 2;
           }
 
-          // setTimeout(() => {
-          //   debugger;
-          // }, 10);
+          try {
+            if (this.mii.extHatType !== 0) {
+              let hatModel =
+                this.hatModels[this.mii.extHatType].scene.clone(true);
+
+              hatModel.name = "HatScene";
+              // hatModel.scene.renderOrder = -1;
+              let i = 0;
+              if (GLB.asset.extras.partsTransform.hatTranslate) {
+                const [x, y, z] = GLB.asset.extras.partsTransform.hatTranslate;
+                console.log(GLB.asset.extras.partsTransform.hatTranslate);
+                const vec = new THREE.Vector3(x, y, z);
+                hatModel.position.add(vec);
+                //@ts-expect-error
+                window.hatModel = hatModel;
+              }
+              let shaderSetting = await getSetting("shaderType");
+              hatModel.traverse((o: any) => {
+                // "HatRoot" would be the name of the parent object to the hat if it is an armature
+                if (o.name === "HatScene" || o.name === "HatRoot") return;
+
+                if ((o as THREE.Mesh).isMesh) {
+                  let m = o as THREE.Mesh;
+                  const mat = m.material as THREE.MeshStandardMaterial;
+
+                  let tableToPullFrom = MiiFavoriteColorVec3Table;
+                  if (shaderSetting === "none") {
+                    // bug: inaccurate colors
+                    tableToPullFrom = MiiFavoriteColorVec3Table;
+
+                    if (this.simpleShaderLegacyColors === true) {
+                      tableToPullFrom = MiiFavoriteColorVec3Table;
+                    }
+                  }
+                  // const tex = multiplyTexture(
+                  //   mat.map!,
+                  //   tableToPullFrom[
+                  //     this.mii.extHatColor !== 0
+                  //       ? this.mii.extHatColor - 1
+                  //       : this.mii.favoriteColor
+                  //   ]
+                  // );
+                  // VERY HACKY SET HAT TEXTURE
+                  // setTimeout(() => {
+                  // (
+                  //   m.material as THREE.ShaderMaterial
+                  // ).uniforms.s_texture.value = tex;
+                  // }, 16.66);
+                  m.material = new THREE.MeshBasicMaterial({
+                    color: 0xffffff,
+                    map: mat.map!
+                  });
+                  m.material.needsUpdate = true;
+                  m.geometry.userData = {
+                    // ignore: 1,
+                    cullMode: 0,
+                    modulateColor:
+                      MiiFavoriteColorVec3Table[
+                        this.mii.extHatColor !== 0
+                          ? this.mii.extHatColor - 1
+                          : this.mii.favoriteColor
+                      ],
+                    modulateMode: 5, //5,
+                    modulateType: 5 //5,
+                  };
+
+                  i++;
+
+                  if (Config.renderer.useRendererServer === false) {
+                    // apply shader material!
+                    // var mc = m.geometry.userData["modulateColor"];
+                    traverseMesh(m, this.mii);
+                    // m.material = new LUTShaderMaterial({
+                    //   modulateMode: 0,
+                    //   modulateType: 5,
+                    //   modulateColor: [mc[0], mc[1], mc[2], 1],
+                    //   map: tex,
+                    // });
+                  }
+                }
+              });
+
+              GLB.scene.add(hatModel);
+            }
+          } catch (e) {
+            console.error(
+              "Hat type resulted in an error, but we're not going to let that stop the head from rendering!",
+              e
+            );
+          }
         } catch (e) {
           console.error(e);
         }
@@ -1080,17 +1165,22 @@ export class Mii3DScene {
   }
 
   particles!: SparkleParticle[];
-  // particleTimeout!: Timer;
+  lastSparkleTime!: number;
   sparkle() {
     if (!this.particles) this.particles = [];
+    if (!this.lastSparkleTime) this.lastSparkleTime = 0;
+    if (performance.now() - this.lastSparkleTime < 150) {
+      return;
+    }
+
+    this.lastSparkleTime = performance.now();
     // remove all previous sparkles lol
     // this.animators
     //   .keys()
     //   .filter((p) => p.startsWith("particle_"))
     //   .forEach((key) => this.animators.delete(key));
 
-    const loader = new THREE.TextureLoader();
-    loader.load("./assets/images/star.png", (texture) => {
+    this.#textureLoader.load("./assets/images/star.png", (texture) => {
       const pos = new THREE.Vector3();
       const box = new THREE.Box3();
       this.#scene.getObjectByName("MiiHead")!.getWorldPosition(pos);
@@ -1139,9 +1229,18 @@ export class Mii3DScene {
                 const mat = child.material as THREE.MeshBasicMaterial;
                 const oldMat = mat;
 
-                const tex = await this.#textureLoader.loadAsync(
-                  Config.renderer.renderFaceURL + urlParams
-                );
+                var loadUrl = Config.renderer.renderFaceURL + urlParams;
+
+                if (Config.renderer.useRendererServer === false) {
+                  console.log("READY");
+                  const { img, model } = await getMaskTex(this.mii, this);
+                  console.log("DONE");
+                  loadUrl = img;
+                  model.dispose();
+                  console.log("Mask URL:", img);
+                }
+
+                const tex = await this.#textureLoader.loadAsync(loadUrl);
 
                 if (tex) {
                   // Simple shader mask color space fix
@@ -1158,7 +1257,7 @@ export class Mii3DScene {
                     transparent: true,
                     metalness: 1,
                     toneMapped: true,
-                    alphaTest: 0.5,
+                    alphaTest: 0.5
                   });
 
                   // Now... Replace it with shader material
